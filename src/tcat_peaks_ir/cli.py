@@ -41,6 +41,8 @@ BASELINES = ("none", "rubberband", "asls")
 #: Hashed parameters and their defaults. Numbers are canonicalised to float / int
 #: so `--param lag=10` and `--param lag=10.0` cannot fork an id.
 DEFAULTS: dict[str, object] = {
+    "gas": "auto",
+    "count": "prominence",
     "explained_variance": 0.999,
     "lag": 10,
     "r_threshold": 0.1,
@@ -55,6 +57,13 @@ DEFAULTS: dict[str, object] = {
 }
 ASLS_DEFAULTS = {"baseline_lambda": 1e5, "baseline_p": 0.01, "baseline_iterations": 10}
 INTEGERS = {"lag", "baseline_iterations"}
+GAS_SPECIES = ("co", "co2")
+COUNTS = ("prominence", "bic")
+#: How close (cm-1) a picked anchor must sit to a branch maximum, over the gas
+#: temperature range, to be read as that species' wing rather than a band.
+GAS_TOLERANCE_CM1 = 8.0
+GAS_T_RANGE = (300.0, 600.0)
+BIC_FRAMES = 24
 OPTIONAL_WINDOWS = ("frames", "window_cm1")
 
 
@@ -98,8 +107,13 @@ def _validate(P: dict) -> None:
     if P["method"] not in METHODS:
         raise ToolError(f"method={P['method']!r} is not one this implementation knows; known: {METHODS}")
     for name in DEFAULTS.keys() | ASLS_DEFAULTS.keys():
-        if name in P and name != "baseline" and not isinstance(P[name], (int, float)):
+        if name in P and name not in ("baseline", "gas", "count") and not isinstance(P[name], (int, float)):
             raise ToolError(f"--param {name}={P[name]!r} is not a number")
+    if P["count"] not in COUNTS:
+        raise ToolError(f"count={P['count']!r}; known: {COUNTS}")
+    g = str(P["gas"])
+    if g not in ("auto", "none") and not set(g.split(",")) <= set(GAS_SPECIES):
+        raise ToolError(f"gas={g!r}; use auto, none, or a comma list from {GAS_SPECIES}")
     if P["baseline"] not in BASELINES:
         raise ToolError(f"baseline={P['baseline']!r}; known here: {BASELINES} (joint-spline belongs to the "
                         "band fit, where there are bands to join it to)")
@@ -183,12 +197,73 @@ def _peaks(ctx: RunContext) -> None:
                    r_threshold=P["r_threshold"], r_power=P["r_power"])
     anchors = find_anchors(wn, sal.values, min_separation=P["min_separation_cm1"],
                            prominence_fraction=P["prominence_fraction"])
+    sal_anchors_all = anchors.copy()
     if anchors.size == 0:
         raise ToolError("no anchor passed the prominence floor; nothing to emit. A spec with no bands "
                         "would mint a hypothesis that says nothing.")
     k = sal.decomposition.loadings.shape[1]
     ctx.log(f"{k} components at {P['explained_variance']:.4f} variance; |r|>{P['r_threshold']} kept "
             f"{int(sal.kept.sum())}; {len(anchors)} anchors: {np.round(anchors, 1).tolist()}")
+
+    # --- gas-phase species: an anchor at a P or R branch maximum is a wing of one
+    # species, not a band of its own. Absorb such anchors into a template.
+    from tcat_spectra.gas import branch_maxima, isolation
+
+    gas_species, absorbed = [], {}
+    wanted = GAS_SPECIES if P["gas"] == "auto" else () if P["gas"] == "none" else tuple(str(P["gas"]).split(","))
+    for s in wanted:
+        hits = []
+        for T in np.linspace(GAS_T_RANGE[0], GAS_T_RANGE[1], 7):
+            for m in branch_maxima(s, T=float(T)):
+                hits += [float(a) for a in anchors if abs(a - m) <= GAS_TOLERANCE_CM1]
+        hits = sorted(set(hits))
+        if P["gas"] != "auto" or len(hits) >= 1:
+            gas_species.append({"species": s, "absorbed_anchors_cm1": hits, "T_bounds": [250.0, 800.0],
+                                "width_bounds": [2.0, 16.0]})
+            absorbed.update({h: s for h in hits})
+    if absorbed:
+        anchors = np.array([a for a in anchors if float(a) not in absorbed])
+        ctx.log(f"gas species {[g['species'] for g in gas_species]} absorb anchors "
+                f"{sorted(absorbed)}; {len(anchors)} surface bands remain")
+    if anchors.size == 0 and not gas_species:
+        raise ToolError("no anchor survived; nothing to emit")
+
+    # --- band count by BIC (optional): fit sampled frames with the k most salient
+    # anchors, k = 1..len(anchors), plus the gas templates; keep the k that minimises BIC.
+    bic_table = None
+    if P["count"] == "bic" and sal_anchors_all.size > 1:
+        from tcat_spectra.bandfit import GasTemplates, fit_frames_trf
+        from tcat_spectra.noise import estimate as estimate_noise
+
+        # Candidates are EVERY saliency anchor, absorbed wings included: a wing may
+        # carry surface intensity as well (2115 cm-1 is the case in point), and BIC,
+        # not the absorption rule, decides whether a band there earns its parameters.
+        candidates = sal_anchors_all
+        sal_at_all = np.array([sal.values[int(np.argmin(np.abs(wn - a)))] for a in candidates])
+        order = np.argsort(-sal_at_all)
+        sample = np.linspace(0, X.shape[0] - 1, BIC_FRAMES).astype(int)
+        try:
+            nm = estimate_noise(arrays.values[np.ix_(frames, np.flatnonzero(wn_mask))])
+            sigma, rho = nm.sigma, float(np.exp(-1.0 / nm.correlation_length)) if nm.correlation_length > 0 else 0.0
+        except ValueError:
+            sigma, rho = None, 0.0
+        gas_t = GasTemplates(tuple(g["species"] for g in gas_species)) if gas_species else None
+        bic_table = []
+        for k in range(1, len(candidates) + 1):
+            sub = np.sort(candidates[order[:k]])
+            fits = fit_frames_trf(wn, Xc[sample], sub, eta=P["eta"], centre_drift=P["centre_drift"],
+                                  fwhm_ceiling=P["fwhm_ceiling"], fwhm_floor=P["fwhm_floor"], gas=gas_t,
+                                  sigma=sigma, rho=rho)
+            n_par = 3 * k + (3 * gas_t.n if gas_t else 0)
+            chi2 = float(sum(f.chi2 if f.chi2 is not None else float((f.residual ** 2).sum()) for f in fits))
+            n_obs = len(sample) * len(wn)
+            bic = chi2 + n_par * len(sample) * np.log(n_obs)   # each frame has its own parameters
+            bic_table.append({"k": k, "anchors_cm1": sub.round(1).tolist(), "chi2": chi2, "bic": float(bic),
+                              "chi2_per_n": chi2 / n_obs})
+        best = min(bic_table, key=lambda r: r["bic"])
+        anchors = np.sort(np.array([a for a in sal_anchors_all if any(abs(a - b) < 0.6 for b in best["anchors_cm1"])]))
+        ctx.log("BIC over the band count: " + ", ".join(f"k={r['k']}: {r['bic']:.0f}" for r in bic_table)
+                + f" -> k = {best['k']}")
 
     d = nearest_distances(anchors)
     y_max = float(Xc.max())
@@ -203,8 +278,16 @@ def _peaks(ctx: RunContext) -> None:
     for i, a in enumerate(anchors):
         free.append({"name": f"w_{tags[i]}", "units": "cm-1",
                      "bounds": [float(P["fwhm_floor"]), float(P["fwhm_ceiling"] * d[i])]})
+    for g in gas_species:
+        free.append({"name": f"a_gas_{g['species']}", "units": "1", "bounds": [0.0, y_max]})
+    if gas_species:
+        # One rotational temperature for every gas species: they share the cell, and a
+        # buried envelope left with its own T runs to the ceiling and becomes a pedestal.
+        free.append({"name": "T_gas", "units": "K", "bounds": gas_species[0]["T_bounds"]})
+    for g in gas_species:
+        free.append({"name": f"width_gas_{g['species']}", "units": "cm-1", "bounds": g["width_bounds"]})
 
-    derivation = (f"{P['method']}: explained_variance {P['explained_variance']}, lag {P['lag']}, "
+    derivation = (f"{P['method']}: gas {P['gas']}, count {P['count']}, explained_variance {P['explained_variance']}, lag {P['lag']}, "
                   f"|r|>{P['r_threshold']} (power {P['r_power']}), separation {P['min_separation_cm1']} cm-1, "
                   f"prominence {P['prominence_fraction']} x median, baseline {P['baseline']}"
                   + (f", frames {P['frames']}" if "frames" in P else "")
@@ -213,7 +296,7 @@ def _peaks(ctx: RunContext) -> None:
         "schema_version": document.get("schema_version", "0.5.0"),
         "spec_id": f"ir-bands-{document['dataset_id']}",
         "family": "generated",
-        "name": f"{len(anchors)} pseudo-Voigt bands discovered in {document['dataset_id']}",
+        "name": f"{len(anchors)} pseudo-Voigt bands" + (f" + {len(gas_species)} gas species" if gas_species else "") + f" discovered in {document['dataset_id']}",
         "description": ("Anchor wavenumbers where the time series of spectra carries time-correlated "
                         "variance, with per-band boxes from the nearest-neighbour spacing. Found without any "
                         "chemical input: a saliency responds to CHANGE, so a species at constant concentration "
@@ -245,6 +328,13 @@ def _peaks(ctx: RunContext) -> None:
         "notes": ("Heights are bounded above by the analysed frames' maximum absorbance here and by each FRAME's "
                   "maximum in the fit, which a spec cannot know. Packing order [centres, heights, fwhms]."),
         "extensions": {
+            "gas_species": gas_species,
+            # The envelope most isolated from the surface bands sets the run's temperature
+            # (tcat-calibrate gas_temperature=resolved); it is one T for every species.
+            **({"gas_temperature": {"mode": "resolved",
+                                    "from": max((g["species"] for g in gas_species),
+                                                key=lambda s: isolation(s, anchors))}} if gas_species else {}),
+            "band_count": {"method": P["count"], **({"bic": bic_table} if bic_table else {})},
             "lineshape": {"profile": "pseudo_voigt", "eta": P["eta"],
                           "area_formula": "[eta*sqrt(pi)/(2 sqrt(ln 2)) + (1-eta)*pi/2] * height * fwhm"},
             "bounds_rule": {"centre_drift": P["centre_drift"], "fwhm_ceiling": P["fwhm_ceiling"],
