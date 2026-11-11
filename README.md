@@ -8,11 +8,26 @@ library it declares, `tcat-spectra`.
 ```
 tcat-peaks-ir --in <2-D absorbance dataset> [--param method=pca-saliency] \
     [--param explained_variance=0.999 lag=10 r_threshold=0.1 r_power=2 \
-             min_separation_cm1=20 prominence_fraction=0.1 baseline=rubberband \
+             min_separation_cm1=20 prominence_fraction=0.1 prominence_reference=median|max \
+             baseline=rubberband count=prominence|bic \
              eta=0.5 centre_drift=0.25 fwhm_ceiling=2 fwhm_floor=1 frames=a:b window_cm1=lo:hi]
         -> a band model-spec: anchors with per-band boxes and the line shape, under a
-           content-addressed id, with a full provenance record and a one-line derivation
+           content-addressed id, with a one-line derivation; its provenance is the
+           artifact's own id (the record beside it says which code ran)
 ```
+
+**Sparse spectra.** The default prominence floor is a fraction of the *median* saliency
+(the source walkthrough's rule), which reads as intended where bands fill the axis. With
+one or two bands on an otherwise empty window the median is the noise level and every
+ripple comes back as an anchor. `prominence_reference=max` makes the floor a fraction of
+the *largest* saliency instead; `count=bic` lets a model comparison decide the count. The
+default is unchanged, so no existing anchor list moves.
+
+**One band.** A lone anchor has no neighbour to size its boxes from, so it takes the
+library's declared lone-band spacing (50 cm-1: a centre box of +/- 12.5 cm-1 and a width
+of 1 to 100 cm-1 with the default fractions), the same spacing the BIC comparison fits a
+single band with. The spec records it (`extensions.bounds_rule`). Boxes with no room in
+them (`centre_drift=0`, a width floor at or above the ceiling) are refused by name.
 
 **Why a tool, and why a model-spec.** One spectrum cannot say how many bands it
 holds -- any smooth curve is reproduced arbitrarily well by enough overlapping

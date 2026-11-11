@@ -21,9 +21,7 @@ which of them enter the hash, and what to write.
 from __future__ import annotations
 
 import argparse
-import datetime as _dt
 import json
-import platform
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +52,11 @@ DEFAULTS: dict[str, object] = {
     "r_power": 2.0,
     "min_separation_cm1": 20.0,
     "prominence_fraction": 0.1,
+    # What the prominence floor is a fraction OF. `median` is the source
+    # walkthrough's rule and stays the default, so no existing anchor list changes.
+    # `max` is for a sparse spectrum, where the median saliency is the noise level
+    # and the median rule returns every ripple (tcat_spectra.decompose).
+    "prominence_reference": "median",
     "baseline": "rubberband",
     "eta": 0.5,
     "centre_drift": 0.25,
@@ -64,6 +67,9 @@ ASLS_DEFAULTS = {"baseline_lambda": 1e5, "baseline_p": 0.01, "baseline_iteration
 INTEGERS = {"lag", "baseline_iterations", "segments"}
 GAS_SPECIES = ("co", "co2")
 COUNTS = ("prominence", "bic")
+PROMINENCE_REFERENCES = ("median", "max")
+#: The hashed parameters whose values are names, not numbers.
+NAMED = ("baseline", "gas", "count", "segments", "prominence_reference")
 #: How close (cm-1) a picked anchor must sit to a branch maximum, over the gas
 #: temperature range, to be a CANDIDATE wing of that species. Position alone
 #: cannot tell a wing from a band that happens to sit there (a Pd+ carbonyl at
@@ -119,10 +125,12 @@ def _validate(P: dict) -> None:
     if P["method"] not in METHODS:
         raise ToolError(f"method={P['method']!r} is not one this implementation knows; known: {METHODS}")
     for name in DEFAULTS.keys() | ASLS_DEFAULTS.keys():
-        if name in P and name not in ("baseline", "gas", "count", "segments") and not isinstance(P[name], (int, float)):
+        if name in P and name not in NAMED and not isinstance(P[name], (int, float)):
             raise ToolError(f"--param {name}={P[name]!r} is not a number")
     if P["count"] not in COUNTS:
         raise ToolError(f"count={P['count']!r}; known: {COUNTS}")
+    if P["prominence_reference"] not in PROMINENCE_REFERENCES:
+        raise ToolError(f"prominence_reference={P['prominence_reference']!r}; known: {PROMINENCE_REFERENCES}")
     seg = P["segments"]
     if seg != "auto" and not (isinstance(seg, (int, float)) and float(seg).is_integer() and seg >= 1):
         raise ToolError(f"segments={seg!r}; auto or an integer >= 1")
@@ -186,7 +194,7 @@ def _peaks(ctx: RunContext) -> None:
     from tcat_data import validate_model_spec
     from tcat_spectra.baseline import correct_frames
     from tcat_spectra.container import find_spectra_file, read_spectra, write_arrays
-    from tcat_spectra.decompose import find_anchors, nearest_distances, saliency
+    from tcat_spectra.decompose import LONE_BAND_SPACING_CM1, band_spacing, find_anchors, saliency
 
     document = _read_document(ctx.input_path(0))
     if "dataset_id" not in document:
@@ -211,7 +219,8 @@ def _peaks(ctx: RunContext) -> None:
     sal = saliency(Xc, explained_variance=P["explained_variance"], lag=P["lag"],
                    r_threshold=P["r_threshold"], r_power=P["r_power"])
     anchors = find_anchors(wn, sal.values, min_separation=P["min_separation_cm1"],
-                           prominence_fraction=P["prominence_fraction"])
+                           prominence_fraction=P["prominence_fraction"],
+                           prominence_reference=P["prominence_reference"])
     k = sal.decomposition.loadings.shape[1]
     ctx.log(f"{k} components at {P['explained_variance']:.4f} variance; |r|>{P['r_threshold']} kept "
             f"{int(sal.kept.sum())}; {len(anchors)} whole-run anchors: {np.round(anchors, 1).tolist()}")
@@ -268,7 +277,8 @@ def _peaks(ctx: RunContext) -> None:
                 sal_s = saliency(Xc[a0:a1], explained_variance=P["explained_variance"], lag=P["lag"],
                                  r_threshold=P["r_threshold"], r_power=P["r_power"])
                 anc_s = find_anchors(wn, sal_s.values, min_separation=P["min_separation_cm1"],
-                                     prominence_fraction=P["prominence_fraction"])
+                                     prominence_fraction=P["prominence_fraction"],
+                                     prominence_reference=P["prominence_reference"])
                 label = f"frames {int(frames[a0])}-{int(frames[a1 - 1])}"
                 segments_out.append({"frames": [int(frames[a0]), int(frames[a1 - 1])], "anchors_cm1": anc_s.round(2).tolist()})
                 rows_s = np.linspace(a0, a1 - 1, min(BIC_FRAMES, a1 - a0)).astype(int)
@@ -370,7 +380,14 @@ def _peaks(ctx: RunContext) -> None:
         ctx.log("BIC over the band count: " + ", ".join(f"k={r['k']}: {r['bic']:.0f}" for r in bic_table)
                 + f" -> k = {best['k']}")
 
-    d = nearest_distances(anchors)
+    # The spacing each band's boxes are sized from: its distance to the nearest
+    # neighbour, and for a LONE band the library's declared lone-band spacing --
+    # the one the BIC comparison above already fitted a single band with. Sized
+    # from the nearest distance alone, a lone anchor's boxes were [c, c] for the
+    # centre and [floor, 0] for the width, and `count=bic` choosing one band on a
+    # one-band spectrum wrote exactly that.
+    d = band_spacing(anchors)
+    lone = len(anchors) == 1
     y_max = float(Xc.max())
     sal_at = np.array([sal_lookup(a) for a in anchors])
     tags = [f"{a:.0f}" for a in anchors]
@@ -383,6 +400,16 @@ def _peaks(ctx: RunContext) -> None:
     for i, a in enumerate(anchors):
         free.append({"name": f"w_{tags[i]}", "units": "cm-1",
                      "bounds": [float(P["fwhm_floor"]), float(P["fwhm_ceiling"] * d[i])]})
+    # A box with no room in it is a hypothesis no fit can use. The parameters can
+    # still ask for one (centre_drift=0; a width floor at or above the ceiling), so
+    # the refusal is here, by name, and nothing is minted.
+    empty = [f"`{f['name']}` bounds {f['bounds']}" for f in free if not f["bounds"][0] < f["bounds"][1]]
+    if empty:
+        raise ToolError(
+            "the boxes these parameters give have no room in them: " + "; ".join(empty)
+            + f". They are sized from centre_drift={P['centre_drift']}, fwhm_floor={P['fwhm_floor']} "
+            f"and fwhm_ceiling={P['fwhm_ceiling']} times each band's spacing "
+            f"({[float(x) for x in d]} cm-1); a bounded fit needs lower < upper.")
     for g in gas_species:
         free.append({"name": f"a_gas_{g['species']}", "units": "1", "bounds": [0.0, y_max]})
     if gas_species:
@@ -395,7 +422,7 @@ def _peaks(ctx: RunContext) -> None:
 
     derivation = (f"{P['method']}: gas {P['gas']}, count {P['count']}, segments {P['segments']}, explained_variance {P['explained_variance']}, lag {P['lag']}, "
                   f"|r|>{P['r_threshold']} (power {P['r_power']}), separation {P['min_separation_cm1']} cm-1, "
-                  f"prominence {P['prominence_fraction']} x median, baseline {P['baseline']}"
+                  f"prominence {P['prominence_fraction']} x {P['prominence_reference']}, baseline {P['baseline']}"
                   + (f", frames {P['frames']}" if "frames" in P else "")
                   + (f", window {P['window_cm1']} cm-1" if "window_cm1" in P else ""))
     spec = {
@@ -404,31 +431,19 @@ def _peaks(ctx: RunContext) -> None:
         "family": "generated",
         "name": f"{len(anchors)} pseudo-Voigt bands" + (f" + {len(gas_species)} gas species" if gas_species else "") + f" discovered in {document['dataset_id']}",
         "description": ("Anchor wavenumbers where the time series of spectra carries time-correlated "
-                        "variance, with per-band boxes from the nearest-neighbour spacing. Found without any "
+                        "variance, with per-band boxes from the nearest-neighbour spacing (a lone band's from "
+                        "the declared lone-band spacing). Found without any "
                         "chemical input: a saliency responds to CHANGE, so a species at constant concentration "
                         "is absent from this list by construction, and a principal component is not a species."),
         "derivation": derivation,
         "parameter_transform": "none",
         "free_parameters": free,
-        # A full provenance RECORD (the model-spec schema refs provenance.schema.json):
-        # the same shape the SDK writes beside the artifact, so a reader of the
-        # spec alone can see what produced it.
-        "provenance": {
-            "artifact_id": ctx.artifact_id,
-            # version is the CONTRACT semver, as the schema's pattern requires; the
-            # digest that identifies the code travels in source_digest, as the SDK writes it.
-            "tool": {"name": DECLARED, "version": __version__, "spoke": SPOKE,
-                     "source_digest": PEAKS.identity.digest, "git_sha": PEAKS.identity.git_sha(),
-                     "conforming": True, "libraries": PEAKS.identity.libraries_record()},
-            "inputs": list(ctx.inputs),
-            "parameters": dict(ctx.parameters),
-            "data_schema_version": document.get("schema_version", "0.5.0"),
-            "autonomy_level": "A1",
-            "durability": ctx.durability,
-            "created_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "host": platform.node() or "unknown",
-            "notes": f"Generated from dataset {document['dataset_id']} ({ctx.inputs[0]}) by {SPOKE}.",
-        },
+        # The artifact's own id: the record the SDK commits beside this document IS
+        # its provenance, stamped from the code that ran. An inline copy needs a
+        # `created_at`, and a wall clock (or a machine name, which this used to
+        # write as well) inside the document makes two runs of one computation
+        # differ in bytes under an id that promises they do not.
+        "provenance": ctx.artifact_id,
         "access_status": document.get("access_status", "internal"),
         "license": document.get("license", "proprietary"),
         "notes": ("Heights are bounded above by the analysed frames' maximum absorbance here and by each FRAME's "
@@ -448,8 +463,13 @@ def _peaks(ctx: RunContext) -> None:
             "lineshape": {"profile": "pseudo_voigt", "eta": P["eta"],
                           "area_formula": "[eta*sqrt(pi)/(2 sqrt(ln 2)) + (1-eta)*pi/2] * height * fwhm"},
             "bounds_rule": {"centre_drift": P["centre_drift"], "fwhm_ceiling": P["fwhm_ceiling"],
-                            "fwhm_floor": P["fwhm_floor"], "height": "frame maximum"},
-            "bands": [{"anchor_cm1": float(a), "nearest_neighbour_cm1": float(d[i]),
+                            "fwhm_floor": P["fwhm_floor"], "height": "frame maximum",
+                            "spacing": "nearest neighbour; a lone band takes lone_band_spacing_cm1",
+                            "lone_band_spacing_cm1": LONE_BAND_SPACING_CM1},
+            # `spacing_cm1` is what the boxes were sized from. A lone band has no
+            # nearest neighbour, so that field is null for it and not a made-up distance.
+            "bands": [{"anchor_cm1": float(a), "nearest_neighbour_cm1": (None if lone else float(d[i])),
+                       "spacing_cm1": float(d[i]),
                        "saliency": float(sal_at[i])} for i, a in enumerate(anchors)],
             "decomposition": {"n_components": int(k),
                               "explained_variance_ratio": sal.decomposition.evr.tolist(),
