@@ -36,7 +36,7 @@ seconds each -- not by differentiation.
 ```bash
 pip install -e ".[fit,dev]"
 tcat-conform tcat-peaks-ir --as tcat-peaks
-pytest -q -m "not slow and not needs_data"
+pytest -q
 ```
 
 ## Provenance of the method
