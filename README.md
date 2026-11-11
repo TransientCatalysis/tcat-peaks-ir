@@ -41,11 +41,10 @@ pytest -q -m "not slow and not needs_data"
 
 ## Provenance of the method
 
-Gunnar L. Sly (PSU), *Fitting Transient IR Spectra Without Assuming the Chemistry*,
-2026. On the 2054 CO/O2 dosing export this reproduces his five components, their
-variance ratios and lag-10 correlations, and his seven anchors (1848.8, 2019.8,
-2089.2, 2115.0, 2178.0, 2332.2, 2363.1 cm-1) to the printed precision, with a
-centred SVD in place of scikit-learn's PCA.
+Gunnar L. Sly (Penn State), *Fitting Transient IR Spectra Without Assuming the Chemistry*,
+2026. On the walkthrough's own measured run this reproduces his components, their
+variance ratios and lag correlations, and his anchors to the printed precision, with
+a centred SVD in place of scikit-learn's PCA.
 
 ## Contract
 

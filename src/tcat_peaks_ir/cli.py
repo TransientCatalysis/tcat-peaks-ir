@@ -281,11 +281,11 @@ def _peaks(ctx: RunContext) -> None:
                         continue
                     # A regime anchor must EARN its three parameters by BIC on the frames it
                     # was found in: the prominence floor is relative, so a quiet regime
-                    # otherwise contributes its noise peaks (measured: 13 of them on the
-                    # 2054 export's pre-dose window). Before paying a refit, a cheap
+                    # otherwise contributes its noise peaks (measured: more than a dozen on a
+                    # quiet pre-dose window). Before paying a refit, a cheap
                     # screen: the candidate's median height above its local surroundings
                     # over the regime's frames must clear a few sigma of the noise, or no
-                    # band there can win BIC (measured: most of an 80 s discovery was
+                    # band there can win BIC (measured: most of a discovery's run time was
                     # refits for candidates that fail this).
                     if sigma is not None:
                         k_a = int(np.argmin(np.abs(wn - a)))
