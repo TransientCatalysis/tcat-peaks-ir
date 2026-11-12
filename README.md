@@ -27,7 +27,9 @@ default is unchanged, so no existing anchor list moves.
 library's declared lone-band spacing (50 cm-1: a centre box of +/- 12.5 cm-1 and a width
 of 1 to 100 cm-1 with the default fractions), the same spacing the BIC comparison fits a
 single band with. The spec records it (`extensions.bounds_rule`). Boxes with no room in
-them (`centre_drift=0`, a width floor at or above the ceiling) are refused by name.
+them (`centre_drift=0`, a width floor at or above the ceiling) are refused by name. Heights carry no
+bounds in the spec: the band fit bounds each by its frame's maximum, which a spec cannot
+know. Two anchors within 1 cm-1 (they would share a name) are refused.
 
 **Why a tool, and why a model-spec.** One spectrum cannot say how many bands it
 holds -- any smooth curve is reproduced arbitrarily well by enough overlapping
@@ -49,7 +51,7 @@ seconds each -- not by differentiation.
 ## Install and check
 
 ```bash
-pip install -e ".[fit,dev]"
+pip install -e ".[dev]"     # scipy, jax and zarr>=3 are hard dependencies
 tcat-conform tcat-peaks-ir --as tcat-peaks
 pytest -q
 ```

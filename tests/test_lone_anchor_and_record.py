@@ -85,11 +85,15 @@ def test_a_lone_anchors_boxes_have_room_and_come_from_the_declared_spacing(lone)
     (band,) = spec["extensions"]["bands"]
     anchor = band["anchor_cm1"]
     assert abs(anchor - CENTRE) < 3.0
-    free = {f["name"].split("_")[0]: f["bounds"] for f in spec["free_parameters"]}
+    free = {f["name"].split("_")[0]: f.get("bounds") for f in spec["free_parameters"]}
     assert free["mu"] == [anchor - 0.25 * D, anchor + 0.25 * D]
     assert free["w"] == [1.0, 2.0 * D]
-    for name, (lo, hi) in free.items():
+    for name in ("mu", "w"):
+        lo, hi = free[name]
         assert lo < hi, f"{name}: [{lo}, {hi}] is a box no fit can use"
+    # A height carries no bounds: the band fit bounds it by each frame's maximum, and a
+    # number here would be read downstream as a cap.
+    assert free["h"] is None
     # The rule is written where a reader of the specification will look for it.
     assert band["spacing_cm1"] == D and band["nearest_neighbour_cm1"] is None
     assert spec["extensions"]["bounds_rule"]["lone_band_spacing_cm1"] == D
@@ -110,7 +114,7 @@ def test_bic_choosing_one_band_writes_boxes_a_fit_can_use(tmp_path):
     assert len(table) > 1, "the median floor passed one anchor only; BIC had nothing to decide"
     assert min(table, key=lambda row: row["bic"])["k"] == 1
     (band,) = spec["extensions"]["bands"]
-    free = {f["name"].split("_")[0]: f["bounds"] for f in spec["free_parameters"]}
+    free = {f["name"].split("_")[0]: f.get("bounds") for f in spec["free_parameters"]}
     assert free["mu"] == [band["anchor_cm1"] - 0.25 * D, band["anchor_cm1"] + 0.25 * D]
     assert free["w"] == [1.0, 2.0 * D]
 
@@ -172,3 +176,15 @@ def test_the_specification_names_no_machine_and_no_clock(store, lone, tmp_path):
     assert rc == 0 and second_id == artifact_id, err
     for name in ("model-spec.json", "saliency.zarr.zip"):
         assert (Path(again.get(second_id)) / name).read_bytes() == (Path(store.get(artifact_id)) / name).read_bytes(), name
+
+
+def test_a_library_failure_is_a_refusal_naming_the_cause(store, monkeypatch):
+    from tcat_spectra import decompose
+
+    def broken(*a, **k):
+        raise ValueError("a library cannot use this input")
+
+    monkeypatch.setattr(decompose, "saliency", broken)
+    rc, out, err = _peaks(store, "--param", "prominence_reference=max", "--param", "lag=11")
+    assert rc == 2 and out == "" and "ValueError: a library cannot use this input" in err
+    assert "Traceback" not in err

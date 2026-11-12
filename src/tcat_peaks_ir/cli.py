@@ -190,6 +190,18 @@ def _select(arrays, params: dict):
 
 
 def _peaks(ctx: RunContext) -> None:
+    """The tool body. A library failure -- the spectra library raises ValueError and
+    KeyError for an input it cannot use -- leaves as a ToolError naming the cause
+    (exit 2, no traceback, nothing minted)."""
+    try:
+        _discover(ctx)
+    except ToolError:
+        raise
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise ToolError(f"cannot discover bands in {ctx.inputs[0]}: {type(exc).__name__}: {exc}") from exc
+
+
+def _discover(ctx: RunContext) -> None:
     _validate(ctx.parameters)
     from tcat_data import validate_model_spec
     from tcat_spectra.baseline import correct_frames
@@ -391,19 +403,32 @@ def _peaks(ctx: RunContext) -> None:
     y_max = float(Xc.max())
     sal_at = np.array([sal_lookup(a) for a in anchors])
     tags = [f"{a:.0f}" for a in anchors]
+    # A band's parameters and the band fit's table columns are named by this tag, so
+    # two anchors within 1 cm-1 would mint a spec whose parameters collide. Only a
+    # min_separation_cm1 below about 1 allows it; refused by name, nothing minted.
+    clash = sorted({t for t in tags if tags.count(t) > 1})
+    if clash:
+        raise ToolError(f"anchors {[float(a) for a in anchors if f'{a:.0f}' in clash]} cm-1 share the "
+                        f"name(s) {clash} (a band is named by its anchor to the nearest cm-1); raise "
+                        f"min_separation_cm1 (now {P['min_separation_cm1']})")
     free = []
     for i, a in enumerate(anchors):
         free.append({"name": f"mu_{tags[i]}", "units": "cm-1",
                      "bounds": [float(a - P["centre_drift"] * d[i]), float(a + P["centre_drift"] * d[i])]})
     for i, a in enumerate(anchors):
-        free.append({"name": f"h_{tags[i]}", "units": "1", "bounds": [0.0, y_max]})
+        # No bounds: the band fit bounds each height by its FRAME's maximum, which a spec
+        # cannot know, and the schema makes bounds optional. A number here would be read
+        # as a cap by tcat-calibrate-ir -- and the maximum of THIS tool's baseline-
+        # corrected frames is the wrong cap under another baseline.
+        free.append({"name": f"h_{tags[i]}", "units": "1"})
     for i, a in enumerate(anchors):
         free.append({"name": f"w_{tags[i]}", "units": "cm-1",
                      "bounds": [float(P["fwhm_floor"]), float(P["fwhm_ceiling"] * d[i])]})
     # A box with no room in it is a hypothesis no fit can use. The parameters can
     # still ask for one (centre_drift=0; a width floor at or above the ceiling), so
     # the refusal is here, by name, and nothing is minted.
-    empty = [f"`{f['name']}` bounds {f['bounds']}" for f in free if not f["bounds"][0] < f["bounds"][1]]
+    empty = [f"`{f['name']}` bounds {f['bounds']}" for f in free
+             if "bounds" in f and not f["bounds"][0] < f["bounds"][1]]
     if empty:
         raise ToolError(
             "the boxes these parameters give have no room in them: " + "; ".join(empty)
@@ -446,8 +471,8 @@ def _peaks(ctx: RunContext) -> None:
         "provenance": ctx.artifact_id,
         "access_status": document.get("access_status", "internal"),
         "license": document.get("license", "proprietary"),
-        "notes": ("Heights are bounded above by the analysed frames' maximum absorbance here and by each FRAME's "
-                  "maximum in the fit, which a spec cannot know. Packing order [centres, heights, fwhms]."),
+        "notes": ("Heights carry no bounds here: the band fit bounds each by its FRAME's maximum, which a spec "
+                  "cannot know. Packing order [centres, heights, fwhms]."),
         "extensions": {
             "gas_species": gas_species,
             "gas_absorption_tests": absorption_tests,
