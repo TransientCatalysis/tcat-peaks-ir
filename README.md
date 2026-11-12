@@ -9,24 +9,34 @@ library it declares, `tcat-spectra`.
 tcat-peaks-ir --in <2-D absorbance dataset> [--param method=pca-saliency] \
     [--param explained_variance=0.999 lag=10 r_threshold=0.1 r_power=2 \
              min_separation_cm1=20 prominence_fraction=0.1 prominence_reference=median|max \
-             baseline=rubberband count=prominence|bic \
+             baseline=rubberband count=bic|prominence \
              eta=0.5 centre_drift=0.25 fwhm_ceiling=2 fwhm_floor=1 frames=a:b window_cm1=lo:hi]
         -> a band model-spec: anchors with per-band boxes and the line shape, under a
            content-addressed id, with a one-line derivation; its provenance is the
            artifact's own id (the record beside it says which code ran)
 ```
 
-**Sparse spectra.** The default prominence floor is a fraction of the *median* saliency
-(the source walkthrough's rule), which reads as intended where bands fill the axis. With
-one or two bands on an otherwise empty window the median is the noise level and every
-ripple comes back as an anchor. `prominence_reference=max` makes the floor a fraction of
-the *largest* saliency instead; `count=bic` lets a model comparison decide the count. The
-default is unchanged, so no existing anchor list moves.
+**Band count and sparse spectra.** Since 0.2.0 the band count is decided by a model
+comparison by default (`count=bic`): the k most salient anchors, k = 1..n, are fitted with
+any gas templates to frames spread over the run, and the k that minimises the Bayesian
+information criterion is kept. `count=prominence` (the source walkthrough's rule, the
+default before 0.2.0) keeps every anchor the prominence floor admits. The floor is a fraction
+of the *median* saliency by default (`prominence_reference=median`); with one or two bands
+on an otherwise empty window the median is the noise level and every ripple clears it,
+which is what the BIC count is for. `prominence_reference=max` makes the floor a fraction of
+the *largest* saliency instead. It is kept by name but not recommended: measured on
+synthetic data with a shoulder at about a fifth of the main band's height and a weak band
+at under a tenth of it, `max` missed both.
 
-**One band.** A lone anchor has no neighbour to size its boxes from, so it takes the
-library's declared lone-band spacing (50 cm-1: a centre box of +/- 12.5 cm-1 and a width
-of 1 to 100 cm-1 with the default fractions), the same spacing the BIC comparison fits a
-single band with. The spec records it (`extensions.bounds_rule`). Boxes with no room in
+**One band, and a band far from the rest.** A lone anchor has no neighbour to size its
+boxes from, so it takes the library's declared lone-band spacing (50 cm-1: a centre box of
++/- 12.5 cm-1 and a width of 1 to 100 cm-1 with the default fractions), the same spacing the
+BIC comparison fits a single band with. A band far from every neighbour takes the same
+WIDTH box: its width ceiling is `fwhm_ceiling` times the smaller of its spacing and the
+lone-band spacing. Sized from the full distance (hundreds of cm-1 for a band well below
+the others), an absent band was fitted as a broad, low pedestal with spurious area. Its
+centre box keeps the full spacing. The spec records both rules
+(`extensions.bounds_rule`, and `spacing_cm1` / `width_spacing_cm1` per band). Boxes with no room in
 them (`centre_drift=0`, a width floor at or above the ceiling) are refused by name. Heights carry no
 bounds in the spec: the band fit bounds each by its frame's maximum, which a spec cannot
 know. Two anchors within 1 cm-1 (they would share a name) are refused.

@@ -40,7 +40,9 @@ BASELINES = ("none", "rubberband", "asls")
 #: so `--param lag=10` and `--param lag=10.0` cannot fork an id.
 DEFAULTS: dict[str, object] = {
     "gas": "auto",
-    "count": "prominence",
+    # `bic` since 0.2.0 (contract 0.10.0): a model comparison decides the count. The
+    # prominence floor alone returned every ripple a sparse spectrum carries.
+    "count": "bic",
     # `auto`: split the run into regimes at the change points of its leading time
     # traces and discover in each, so a species present in one regime only is not
     # outvoted by the others; an integer caps the number of regimes; 1 is the
@@ -53,9 +55,11 @@ DEFAULTS: dict[str, object] = {
     "min_separation_cm1": 20.0,
     "prominence_fraction": 0.1,
     # What the prominence floor is a fraction OF. `median` is the source
-    # walkthrough's rule and stays the default, so no existing anchor list changes.
-    # `max` is for a sparse spectrum, where the median saliency is the noise level
-    # and the median rule returns every ripple (tcat_spectra.decompose).
+    # walkthrough's rule and the default. `max` (a floor relative to the strongest
+    # feature) suits a sparse spectrum, where the median saliency is the noise
+    # level; measured on synthetic data with a shoulder at about a fifth of the
+    # main band's height and a weak band at under a tenth, it missed both, so it is
+    # kept by name only (tcat_spectra.decompose).
     "prominence_reference": "median",
     "baseline": "rubberband",
     "eta": 0.5,
@@ -206,7 +210,8 @@ def _discover(ctx: RunContext) -> None:
     from tcat_data import validate_model_spec
     from tcat_spectra.baseline import correct_frames
     from tcat_spectra.container import find_spectra_file, read_spectra, write_arrays
-    from tcat_spectra.decompose import LONE_BAND_SPACING_CM1, band_spacing, find_anchors, saliency
+    from tcat_spectra.decompose import (LONE_BAND_SPACING_CM1, band_spacing, find_anchors, saliency,
+                                        width_spacing)
 
     document = _read_document(ctx.input_path(0))
     if "dataset_id" not in document:
@@ -246,6 +251,14 @@ def _discover(ctx: RunContext) -> None:
         sigma, rho = None, 0.0
     sample = np.linspace(0, X.shape[0] - 1, BIC_FRAMES).astype(int)
 
+    def width_boxes(band_anchors):
+        """The width boxes the spec will carry: fwhm_floor to fwhm_ceiling times the
+        CAPPED spacing (`width_spacing`), so the count is chosen under the boxes the
+        band fit will use."""
+        band_anchors = np.sort(np.asarray(band_anchors, float))
+        return np.column_stack([np.full(len(band_anchors), float(P["fwhm_floor"])),
+                                float(P["fwhm_ceiling"]) * width_spacing(band_anchors)])
+
     def bic_of(band_anchors, gas_t, rows=None):
         """BIC of (bands + templates) on sampled frames (``rows``, default the run-wide
         sample), each frame its own parameters."""
@@ -256,9 +269,11 @@ def _discover(ctx: RunContext) -> None:
             return float("inf"), float("nan")
         if band_anchors.size == 0:
             band_anchors = None
-        fits = fit_frames_trf(wn, Xc[rows], band_anchors if band_anchors is not None else np.array([wn.mean()]),
+        fitted = band_anchors if band_anchors is not None else np.array([wn.mean()])
+        fits = fit_frames_trf(wn, Xc[rows], fitted,
                               eta=P["eta"], centre_drift=P["centre_drift"], fwhm_ceiling=P["fwhm_ceiling"],
-                              fwhm_floor=P["fwhm_floor"], gas=gas_t, sigma=sigma, rho=rho,
+                              fwhm_floor=P["fwhm_floor"], fwhm_bounds=width_boxes(fitted),
+                              gas=gas_t, sigma=sigma, rho=rho,
                               pins=({1: 0.0} if band_anchors is None else None))
         n_par = 3 * (0 if band_anchors is None else len(band_anchors)) + (gas_t.n_params if gas_t else 0)
         chi2 = float(sum(f.chi2 if f.chi2 is not None else float((f.residual ** 2).sum()) for f in fits))
@@ -399,6 +414,7 @@ def _discover(ctx: RunContext) -> None:
     # centre and [floor, 0] for the width, and `count=bic` choosing one band on a
     # one-band spectrum wrote exactly that.
     d = band_spacing(anchors)
+    dw = width_spacing(anchors)
     lone = len(anchors) == 1
     y_max = float(Xc.max())
     sal_at = np.array([sal_lookup(a) for a in anchors])
@@ -423,7 +439,7 @@ def _discover(ctx: RunContext) -> None:
         free.append({"name": f"h_{tags[i]}", "units": "1"})
     for i, a in enumerate(anchors):
         free.append({"name": f"w_{tags[i]}", "units": "cm-1",
-                     "bounds": [float(P["fwhm_floor"]), float(P["fwhm_ceiling"] * d[i])]})
+                     "bounds": [float(P["fwhm_floor"]), float(P["fwhm_ceiling"] * dw[i])]})
     # A box with no room in it is a hypothesis no fit can use. The parameters can
     # still ask for one (centre_drift=0; a width floor at or above the ceiling), so
     # the refusal is here, by name, and nothing is minted.
@@ -434,7 +450,8 @@ def _discover(ctx: RunContext) -> None:
             "the boxes these parameters give have no room in them: " + "; ".join(empty)
             + f". They are sized from centre_drift={P['centre_drift']}, fwhm_floor={P['fwhm_floor']} "
             f"and fwhm_ceiling={P['fwhm_ceiling']} times each band's spacing "
-            f"({[float(x) for x in d]} cm-1); a bounded fit needs lower < upper.")
+            f"({[float(x) for x in d]} cm-1; capped at {LONE_BAND_SPACING_CM1:g} for the widths); "
+            "a bounded fit needs lower < upper.")
     for g in gas_species:
         free.append({"name": f"a_gas_{g['species']}", "units": "1", "bounds": [0.0, y_max]})
     if gas_species:
@@ -490,11 +507,16 @@ def _discover(ctx: RunContext) -> None:
             "bounds_rule": {"centre_drift": P["centre_drift"], "fwhm_ceiling": P["fwhm_ceiling"],
                             "fwhm_floor": P["fwhm_floor"], "height": "frame maximum",
                             "spacing": "nearest neighbour; a lone band takes lone_band_spacing_cm1",
-                            "lone_band_spacing_cm1": LONE_BAND_SPACING_CM1},
+                            "lone_band_spacing_cm1": LONE_BAND_SPACING_CM1,
+                            # A band far from every neighbour takes the lone band's
+                            # width box: its fwhm ceiling is fwhm_ceiling x
+                            # min(spacing, lone_band_spacing_cm1). Uncapped, an absent
+                            # far band was fitted as a broad pedestal with spurious area.
+                            "width_spacing": "min(spacing, lone_band_spacing_cm1)"},
             # `spacing_cm1` is what the boxes were sized from. A lone band has no
             # nearest neighbour, so that field is null for it and not a made-up distance.
             "bands": [{"anchor_cm1": float(a), "nearest_neighbour_cm1": (None if lone else float(d[i])),
-                       "spacing_cm1": float(d[i]),
+                       "spacing_cm1": float(d[i]), "width_spacing_cm1": float(dw[i]),
                        "saliency": float(sal_at[i])} for i, a in enumerate(anchors)],
             "decomposition": {"n_components": int(k),
                               "explained_variance_ratio": sal.decomposition.evr.tolist(),
@@ -530,11 +552,18 @@ PEAKS = Tool(
     name=DECLARED,
     prefix="band",
     help="Locate the bands a time series of IR spectra supports (PCA saliency) and emit them as a model-spec.",
+    epilog=("The band count is decided by BIC by default (count=bic); count=prominence keeps\n"
+            "every anchor the prominence floor admits. The floor is a fraction of the MEDIAN\n"
+            "saliency (prominence_reference=median, default); `max` is kept by name but misses\n"
+            "shoulders and weak bands. A band far from every neighbour takes the lone-band\n"
+            "width box (bounds_rule.width_spacing in the emitted spec)."),
     run=_peaks,
     min_inputs=1,
     max_inputs=1,
     add_arguments=_arguments,
     hashed_parameters=_hashed,
+    # Every --param key this implementation reads; any other is refused by name.
+    known_parameters=frozenset({"method", *DEFAULTS, *ASLS_DEFAULTS, *OPTIONAL_WINDOWS}),
     artifact_name=_name,
     default_durability="durable",
     notes="tcat-peaks-ir. Input: a 2-D absorbance dataset from tcat-calibrate-ir. Output: a band model-spec.",

@@ -130,16 +130,17 @@ def test_boxes_with_no_room_are_refused_by_name_and_nothing_is_minted(store):
 
 
 def test_the_median_floor_is_still_the_default_and_still_returns_noise_anchors_here(store, lone):
-    """The default is unchanged on purpose (changing it would change every existing
-    anchor list), and on a sparse spectrum it returns ripples. Pinned from both sides,
+    """The median floor stays the default, and on a sparse spectrum it returns ripples
+    when nothing else decides the count (`count=prominence`). Pinned from both sides,
     so the default cannot move, and the option cannot stop working, unnoticed."""
-    rc, artifact_id, err = _peaks(store)
+    rc, artifact_id, err = _peaks(store, "--param", "count=prominence")
     assert rc == 0, err
     default = [b["anchor_cm1"] for b in _spec(store, artifact_id)["extensions"]["bands"]]
     assert any(abs(a - CENTRE) < 3.0 for a in default)
     assert len(default) > 1, "the median floor no longer passes noise here; the default changed"
 
-    rc, explicit, err = _peaks(store, "--param", "prominence_reference=median", "--dry-run")
+    rc, explicit, err = _peaks(store, "--param", "count=prominence",
+                               "--param", "prominence_reference=median", "--dry-run")
     assert rc == 0 and explicit == artifact_id, "the default is not the median rule"
 
     assert len(lone[1]["extensions"]["bands"]) == 1
@@ -188,3 +189,67 @@ def test_a_library_failure_is_a_refusal_naming_the_cause(store, monkeypatch):
     rc, out, err = _peaks(store, "--param", "prominence_reference=max", "--param", "lag=11")
     assert rc == 2 and out == "" and "ValueError: a library cannot use this input" in err
     assert "Traceback" not in err
+
+
+def test_the_default_band_count_is_decided_by_bic():
+    """Contract 0.10.0: the default `count` is `bic`. Under the prominence floor alone
+    a sparse spectrum returned every ripple as a band."""
+    from tcat_peaks_ir.cli import DEFAULTS
+
+    assert DEFAULTS["count"] == "bic"
+
+
+def test_the_default_call_is_the_bic_count_and_not_the_prominence_count(store):
+    rc, default_id, _ = _peaks(store, "--dry-run")
+    rc2, bic_id, _ = _peaks(store, "--param", "count=bic", "--dry-run")
+    rc3, prominence_id, _ = _peaks(store, "--param", "count=prominence", "--dry-run")
+    assert rc == rc2 == rc3 == 0
+    assert default_id == bic_id != prominence_id
+
+
+FAR = "conc-twoband-2026-01-01-1a2b3c"
+
+
+def test_a_band_far_from_its_neighbour_takes_the_lone_band_width_box(tmp_path):
+    """Two bands 82 cm-1 apart. Sized from that distance, each width box ran to
+    164 cm-1, and an ABSENT band was fitted as a broad pedestal with spurious area
+    on clean-surface frames. Past the lone-band spacing the width box is the lone
+    band's; the centre box still takes the full spacing."""
+    from tcat_spectra.decompose import LONE_BAND_SPACING_CM1 as D
+
+    rng = np.random.default_rng(5)
+    wn = np.linspace(2190.0, 1950.0, 121)
+    t = np.linspace(0.0, 1.0, 90)
+    h1 = np.where(t > 0.25, 0.04 * np.sin(np.pi * (t - 0.25) / 0.75) ** 2, 0.0)
+    h2 = np.where(t > 0.5, 0.03 * (t - 0.5) * 2.0, 0.0)
+    Y = np.stack([np.asarray(profiles(wn, np.array([2072.0, 1990.0, a, b, 24.0, 30.0]), 0.5)).sum(axis=1)
+                  for a, b in zip(h1, h2)])
+    Y += 2e-4 * rng.standard_normal(Y.shape)
+    src = tmp_path / "abs"
+    src.mkdir()
+    write_spectra(src / "spectra.zarr.zip", SpectralArrays(wavenumber=wn, values=Y, quantity="absorbance"))
+    (src / "dataset.json").write_text(json.dumps({
+        "dataset_id": "two-band-movie", "schema_version": "0.9.0", "access_status": "public",
+        "license": "CC-BY-4.0", "corrections_applied": [{"name": "beer_lambert_absorbance"}]}))
+    (src / "provenance.json").write_text(json.dumps({
+        "artifact_id": FAR, "tool": {"name": "test-fixture", "version": "0.0.0"},
+        "inputs": [], "parameters": {}, "note": "two-band movie planted by a test"}))
+    store = LocalStore(tmp_path / "store")
+    store.put(src, FAR, durability="ephemeral")
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = PEAKS.main(["--in", FAR, "--store", str(store.root), "--param", "method=pca-saliency",
+                         "--param", "count=prominence", "--param", "prominence_reference=max",
+                         "--param", "segments=1"])
+    assert rc == 0, err.getvalue()
+    spec = _spec(store, out.getvalue().strip())
+    bands = spec["extensions"]["bands"]
+    assert [round(b["anchor_cm1"]) for b in bands] == [1990, 2072], bands
+    bounds = {f["name"]: f.get("bounds") for f in spec["free_parameters"]}
+    for band in bands:
+        tag = f"{band['anchor_cm1']:.0f}"
+        assert band["spacing_cm1"] > D and band["width_spacing_cm1"] == D
+        assert bounds[f"w_{tag}"] == [1.0, 2.0 * D]
+        lo, hi = bounds[f"mu_{tag}"]
+        assert hi - lo == pytest.approx(2 * 0.25 * band["spacing_cm1"])
+    assert spec["extensions"]["bounds_rule"]["width_spacing"] == "min(spacing, lone_band_spacing_cm1)"
