@@ -259,6 +259,8 @@ def _discover(ctx: RunContext) -> None:
         return np.column_stack([np.full(len(band_anchors), float(P["fwhm_floor"])),
                                 float(P["fwhm_ceiling"]) * width_spacing(band_anchors)])
 
+    solver_outcomes = {}
+
     def bic_of(band_anchors, gas_t, rows=None):
         """BIC of (bands + templates) on sampled frames (``rows``, default the run-wide
         sample), each frame its own parameters."""
@@ -278,6 +280,12 @@ def _discover(ctx: RunContext) -> None:
         n_par = 3 * (0 if band_anchors is None else len(band_anchors)) + (gas_t.n_params if gas_t else 0)
         chi2 = float(sum(f.chi2 if f.chi2 is not None else float((f.residual ** 2).sum()) for f in fits))
         n_obs = len(rows) * len(wn)
+        # How the sampled frames were solved, for the record: a frame that did not
+        # converge contributes an upper bound on its chi2, which can only count against
+        # that model, so it is reported rather than dropped.
+        solver_outcomes["not_converged"] = int(sum(not f.converged for f in fits))
+        solver_outcomes["lsmr_after_svd_failure"] = int(sum(
+            getattr(f, "trust_region_solver", "exact") != "exact" for f in fits))
         return float(chi2 + n_par * len(rows) * np.log(n_obs)), chi2 / n_obs
 
     # --- gas-phase species: an anchor at a P or R branch maximum is a wing of one
@@ -401,7 +409,9 @@ def _discover(ctx: RunContext) -> None:
         for kk in range(1, len(cand) + 1):
             sub = np.sort(cand[order[:kk]])
             b, cpn = bic_of(sub, gas_t)
-            bic_table.append({"k": kk, "anchors_cm1": sub.round(1).tolist(), "bic": b, "chi2_per_n": cpn})
+            bic_table.append({"k": kk, "anchors_cm1": sub.round(1).tolist(), "bic": b, "chi2_per_n": cpn,
+                              "frames_not_converged": solver_outcomes.get("not_converged", 0),
+                              "frames_lsmr_after_svd_failure": solver_outcomes.get("lsmr_after_svd_failure", 0)})
         best = min(bic_table, key=lambda r: r["bic"])
         anchors = np.sort(np.array([a for a in sal_anchors_all if any(abs(a - b) < 0.6 for b in best["anchors_cm1"])]))
         ctx.log("BIC over the band count: " + ", ".join(f"k={r['k']}: {r['bic']:.0f}" for r in bic_table)
