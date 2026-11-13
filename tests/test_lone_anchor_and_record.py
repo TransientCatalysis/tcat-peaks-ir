@@ -253,3 +253,24 @@ def test_a_band_far_from_its_neighbour_takes_the_lone_band_width_box(tmp_path):
         lo, hi = bounds[f"mu_{tag}"]
         assert hi - lo == pytest.approx(2 * 0.25 * band["spacing_cm1"])
     assert spec["extensions"]["bounds_rule"]["width_spacing"] == "min(spacing, lone_band_spacing_cm1)"
+
+
+def test_the_bic_sweep_stops_after_consecutive_rises_and_records_where(tmp_path):
+    """Candidates enter in saliency order, so past the minimum each further band is
+    mostly noise; refitting every one of them took a noisy discovery from about a
+    minute to 37. The sweep stops once BIC has risen BIC_PATIENCE times in a row past
+    the best, and the record says how many candidates there were and where it stopped."""
+    from tcat_peaks_ir.cli import BIC_PATIENCE
+
+    store = _plant(tmp_path, noise=1e-3)
+    rc, artifact_id, err = _peaks(store, "--param", "count=bic")
+    assert rc == 0, err
+    count = _spec(store, artifact_id)["extensions"]["band_count"]
+    table, sweep = count["bic"], count["sweep"]
+    best = min(range(len(table)), key=lambda i: table[i]["bic"])
+    assert sweep["patience"] == BIC_PATIENCE and sweep["last_k"] == table[-1]["k"]
+    if sweep["stopped_early"]:
+        assert len(table) == best + 1 + BIC_PATIENCE
+        assert all(row["bic"] >= table[best]["bic"] for row in table[best + 1:])
+    else:
+        assert len(table) == sweep["candidates"]

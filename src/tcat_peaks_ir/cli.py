@@ -83,7 +83,24 @@ NAMED = ("baseline", "gas", "count", "segments", "prominence_reference")
 #: and every material.
 GAS_TOLERANCE_CM1 = 8.0
 GAS_T_RANGE = (300.0, 600.0)
+#: The gas width box every template is fitted in (FWHM, cm-1).
+GAS_WIDTH_BOUNDS = (2.0, 16.0)
+#: Each species' BIC comparison fits only the wavenumbers its envelope can reach --
+#: where the envelope at the hottest temperature searched and the widest width allowed
+#: exceeds GAS_WINDOW_FLOOR of its maximum -- plus GAS_WINDOW_MARGIN_CM1, and only the
+#: anchors inside. A band outside that window cannot change which of the three models
+#: fits the window better, and fitting every anchor across the whole spectrum made this
+#: step ~570 s of a ~620 s discovery on a noisy movie (27 anchors). Constants of the name.
+GAS_WINDOW_FLOOR = 1e-3
+GAS_WINDOW_MARGIN_CM1 = 20.0
 BIC_FRAMES = 24
+#: The BIC sweep over the band count stops once BIC has risen at this many
+#: consecutive k beyond the best so far. Candidates enter in saliency order, so past
+#: the minimum each further band is mostly noise; on a noisy movie the full sweep
+#: refitted every anchor above the floor (27 on the regime test, the largest fit with
+#: 27 bands) and discovery went from about a minute to 37. A constant of the name:
+#: it changes what `count=bic` returns only when BIC falls again after this many rises.
+BIC_PATIENCE = 3
 OPTIONAL_WINDOWS = ("frames", "window_cm1")
 
 
@@ -261,25 +278,28 @@ def _discover(ctx: RunContext) -> None:
 
     solver_outcomes = {}
 
-    def bic_of(band_anchors, gas_t, rows=None):
+    def bic_of(band_anchors, gas_t, rows=None, cols=None):
         """BIC of (bands + templates) on sampled frames (``rows``, default the run-wide
-        sample), each frame its own parameters."""
+        sample), each frame its own parameters; on the wavenumber mask ``cols`` when
+        given (a gas window), else the whole range."""
         from tcat_spectra.bandfit import fit_frames_trf
         rows = sample if rows is None else rows
+        cols = np.ones(len(wn), bool) if cols is None else np.asarray(cols, bool)
+        wn_c = wn[cols]
         band_anchors = np.sort(np.asarray(band_anchors, float))
         if band_anchors.size == 0 and gas_t is None:
             return float("inf"), float("nan")
         if band_anchors.size == 0:
             band_anchors = None
-        fitted = band_anchors if band_anchors is not None else np.array([wn.mean()])
-        fits = fit_frames_trf(wn, Xc[rows], fitted,
+        fitted = band_anchors if band_anchors is not None else np.array([wn_c.mean()])
+        fits = fit_frames_trf(wn_c, Xc[rows][:, cols], fitted,
                               eta=P["eta"], centre_drift=P["centre_drift"], fwhm_ceiling=P["fwhm_ceiling"],
                               fwhm_floor=P["fwhm_floor"], fwhm_bounds=width_boxes(fitted),
-                              gas=gas_t, sigma=sigma, rho=rho,
+                              gas=gas_t, sigma=(None if sigma is None else sigma[cols]), rho=rho,
                               pins=({1: 0.0} if band_anchors is None else None))
         n_par = 3 * (0 if band_anchors is None else len(band_anchors)) + (gas_t.n_params if gas_t else 0)
         chi2 = float(sum(f.chi2 if f.chi2 is not None else float((f.residual ** 2).sum()) for f in fits))
-        n_obs = len(rows) * len(wn)
+        n_obs = len(rows) * int(cols.sum())
         # How the sampled frames were solved, for the record: a frame that did not
         # converge contributes an upper bound on its chi2, which can only count against
         # that model, so it is reported rather than dropped.
@@ -366,25 +386,45 @@ def _discover(ctx: RunContext) -> None:
                 hits += [float(a) for a in anchors if abs(a - m) <= GAS_TOLERANCE_CM1]
         candidates[sp] = sorted(set(hits))
     declared = [sp for sp in wanted if P["gas"] != "auto" or candidates[sp]]
+    from tcat_spectra.gas import SPECIES as _GAS_SPECIES, envelope as _envelope
+
+    def gas_window(sp):
+        nu0 = _GAS_SPECIES[sp]["nu0"]
+        grid = np.linspace(nu0 - 400.0, nu0 + 400.0, 8001)
+        env = np.asarray(_envelope(grid, sp, T=GAS_T_RANGE[1], width=GAS_WIDTH_BOUNDS[1]))
+        reach = grid[env > GAS_WINDOW_FLOOR]
+        return float(reach.min() - GAS_WINDOW_MARGIN_CM1), float(reach.max() + GAS_WINDOW_MARGIN_CM1)
+
+    windows = {sp: gas_window(sp) for sp in declared}
     for sp in declared:
         hits = candidates[sp]
-        others = [a for a in anchors if float(a) not in hits]
-        templates = GasTemplates(tuple(declared))
-        no_template = GasTemplates(tuple(x for x in declared if x != sp)) if len(declared) > 1 else None
-        # Three models on the sampled frames, under the noise model. Lowest BIC wins:
-        # template alone (the wings are the envelope) / template and bands (both) /
-        # bands alone (there is no such gas here).
-        bic_a, _ = bic_of(others, templates)
-        bic_b, _ = bic_of(list(others) + hits, templates) if hits else (float("inf"), None)
-        bic_c, _ = bic_of(list(others) + hits, no_template) if hits else (float("inf"), None)
+        lo_w, hi_w = windows[sp]
+        cols = (wn >= lo_w) & (wn <= hi_w)
+        if not cols.any():
+            raise ToolError(f"gas={P['gas']!r} names {sp}, whose envelope ({lo_w:.0f}-{hi_w:.0f} cm-1) "
+                            f"lies outside the measured range ({wn.min():.0f}-{wn.max():.0f} cm-1)")
+        others = [a for a in anchors if float(a) not in hits and lo_w <= float(a) <= hi_w]
+        # Templates for the species whose envelopes reach this window; another species
+        # with no support here would be an amplitude the data cannot see.
+        here = tuple(x for x in declared if windows[x][0] < hi_w and windows[x][1] > lo_w)
+        templates = GasTemplates(here)
+        no_template = GasTemplates(tuple(x for x in here if x != sp)) if len(here) > 1 else None
+        # Three models on the sampled frames and the species' window, under the noise
+        # model. Lowest BIC wins: template alone (the wings are the envelope) / template
+        # and bands (both) / bands alone (there is no such gas here).
+        bic_a, _ = bic_of(others, templates, cols=cols)
+        bic_b, _ = bic_of(list(others) + hits, templates, cols=cols) if hits else (float("inf"), None)
+        bic_c, _ = bic_of(list(others) + hits, no_template, cols=cols) if hits else (float("inf"), None)
         choice = min((("template-only", bic_a), ("template-and-bands", bic_b), ("bands-only", bic_c)), key=lambda t: t[1])[0]
         absorption_tests.append({"species": sp, "candidate_anchors_cm1": hits,
+                                 "window_cm1": [round(lo_w, 1), round(hi_w, 1)],
+                                 "anchors_in_window": len(others) + len(hits),
                                  "bic": {"template_only": bic_a, "template_and_bands": bic_b, "bands_only": bic_c},
                                  "decision": choice})
         if choice == "bands-only":
             continue
         entry = {"species": sp, "absorbed_anchors_cm1": (hits if choice == "template-only" else []),
-                 "candidate_anchors_cm1": hits, "T_bounds": [250.0, 800.0], "width_bounds": [2.0, 16.0]}
+                 "candidate_anchors_cm1": hits, "T_bounds": [250.0, 800.0], "width_bounds": list(GAS_WIDTH_BOUNDS)}
         gas_species.append(entry)
         if choice == "template-only":
             absorbed.update({h: sp for h in hits})
@@ -398,7 +438,7 @@ def _discover(ctx: RunContext) -> None:
 
     # --- band count by BIC (optional): fit sampled frames with the k most salient
     # anchors, k = 1..len(anchors), plus the gas templates; keep the k that minimises BIC.
-    bic_table = None
+    bic_table, bic_sweep = None, None
     if P["count"] == "bic" and sal_anchors_all.size > 1:
         # Candidates are EVERY saliency anchor, absorbed wings included, and the gas
         # templates ride along; BIC, not the prominence floor, decides the count.
@@ -406,16 +446,27 @@ def _discover(ctx: RunContext) -> None:
         order = np.argsort([-sal_lookup(a) for a in cand])
         gas_t = GasTemplates(tuple(g["species"] for g in gas_species)) if gas_species else None
         bic_table = []
+        best_bic, rises = float("inf"), 0
         for kk in range(1, len(cand) + 1):
             sub = np.sort(cand[order[:kk]])
             b, cpn = bic_of(sub, gas_t)
             bic_table.append({"k": kk, "anchors_cm1": sub.round(1).tolist(), "bic": b, "chi2_per_n": cpn,
                               "frames_not_converged": solver_outcomes.get("not_converged", 0),
                               "frames_lsmr_after_svd_failure": solver_outcomes.get("lsmr_after_svd_failure", 0)})
+            if b < best_bic:
+                best_bic, rises = b, 0
+            else:
+                rises += 1
+                if rises >= BIC_PATIENCE:
+                    break
+        bic_sweep = {"candidates": int(len(cand)), "last_k": int(bic_table[-1]["k"]),
+                     "stopped_early": bool(bic_table[-1]["k"] < len(cand)), "patience": BIC_PATIENCE}
         best = min(bic_table, key=lambda r: r["bic"])
         anchors = np.sort(np.array([a for a in sal_anchors_all if any(abs(a - b) < 0.6 for b in best["anchors_cm1"])]))
         ctx.log("BIC over the band count: " + ", ".join(f"k={r['k']}: {r['bic']:.0f}" for r in bic_table)
-                + f" -> k = {best['k']}")
+                + f" -> k = {best['k']}"
+                + (f" (stopped after {BIC_PATIENCE} consecutive rises; {len(cand)} candidates)"
+                   if bic_sweep["stopped_early"] else ""))
 
     # The spacing each band's boxes are sized from: its distance to the nearest
     # neighbour, and for a LONE band the library's declared lone-band spacing --
@@ -511,7 +562,7 @@ def _discover(ctx: RunContext) -> None:
             **({"gas_temperature": {"mode": "resolved",
                                     "from": max((g["species"] for g in gas_species),
                                                 key=lambda s: isolation(s, anchors))}} if gas_species else {}),
-            "band_count": {"method": P["count"], **({"bic": bic_table} if bic_table else {})},
+            "band_count": {"method": P["count"], **({"bic": bic_table, "sweep": bic_sweep} if bic_table else {})},
             "lineshape": {"profile": "pseudo_voigt", "eta": P["eta"],
                           "area_formula": "[eta*sqrt(pi)/(2 sqrt(ln 2)) + (1-eta)*pi/2] * height * fwhm"},
             "bounds_rule": {"centre_drift": P["centre_drift"], "fwhm_ceiling": P["fwhm_ceiling"],

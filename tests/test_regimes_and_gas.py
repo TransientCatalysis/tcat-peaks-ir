@@ -88,6 +88,11 @@ def test_regime_discovery_finds_a_band_present_in_one_regime_and_bic_keeps_a_sur
     assert whole["extensions"]["segments"]["regimes"] == []
     tests = {t["species"]: t["decision"] for t in auto["extensions"]["gas_absorption_tests"]}
     assert tests.get("co2") == "template-only"
+    # Each comparison fits its species' window only, and the record says which.
+    for t in auto["extensions"]["gas_absorption_tests"]:
+        lo_w, hi_w = t["window_cm1"]
+        assert all(lo_w <= a <= hi_w for a in t["candidate_anchors_cm1"])
+        assert 0 < t["anchors_in_window"] < auto["extensions"]["band_count"]["sweep"]["candidates"]
     assert tests.get("co", "bands-only") in ("bands-only", "template-and-bands")
     assert any(abs(a - 2080) < 6 for a in anchors_auto) and any(abs(a - 1930) < 6 for a in anchors_auto)
     assert len(auto["extensions"]["segments"]["regimes"]) >= 2
